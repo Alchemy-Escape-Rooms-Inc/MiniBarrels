@@ -56,6 +56,7 @@ DEFAULT_CONFIG = {
     "lid_radius": 85,          # px around slot center that is searched
     "max_color_dist": 60.0,    # Lab distance above which a splotch is "unknown"
     "min_blob_px": 250,        # smaller than this -> no splotch / empty slot
+    "empty_match": 0.35,       # 11-07: grate pattern match vs empty_tray_ref.png at/above this = EMPTY slot
     "calibrate_names": ["Red", "Yellow", "Green", "Blue", "Black"],
     # filled by --calibrate: name -> [L, a, b]
     "colors": {},
@@ -172,13 +173,63 @@ def splotch_color(lab, center, radius, min_px):
     return np.median(px, axis=0), mask, area
 
 
+EMPTY_REF_PATH = os.path.join(HERE, "empty_tray_ref.png")
+_empty_ref = {"img": None, "mtime": None}
+
+
+def _hp(gray):
+    # fine detail only (the grate's grid), so room lighting changes don't matter
+    return gray - cv2.GaussianBlur(gray, (0, 0), 3)
+
+
+def empty_scores(frame, cfg):
+    """2026-11-07: an empty slot shows the bare black grate, which the splotch
+    reader took for the Black (Yeast) barrel -> RedBeard nagged 'wrong spot' at an
+    empty tray. Compare each slot's fine detail with a photo of the EMPTY tray
+    (--calibrate-empty). Grate visible -> high match (0.6+); a barrel lid -> ~0.1.
+    Returns None per slot when there is no reference yet."""
+    n = len(cfg["slots"])
+    if not os.path.exists(EMPTY_REF_PATH):
+        return [None] * n
+    mt = os.path.getmtime(EMPTY_REF_PATH)
+    if _empty_ref["mtime"] != mt:
+        _empty_ref["img"] = cv2.imread(EMPTY_REF_PATH, cv2.IMREAD_GRAYSCALE).astype(np.float32)
+        _empty_ref["mtime"] = mt
+    ref = _empty_ref["img"]
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    if ref.shape != gray.shape:
+        return [None] * n
+    h = int(cfg["lid_radius"] * 0.55); m = 12
+    H, W = gray.shape
+    out = []
+    for (x, y) in cfg["slots"]:
+        x, y = int(x), int(y)
+        if y - h - m < 0 or x - h - m < 0 or y + h + m > H or x + h + m > W:
+            out.append(None); continue
+        rp = _hp(ref[y - h - m:y + h + m, x - h - m:x + h + m])
+        cur = _hp(gray[y - h:y + h, x - h:x + h])
+        out.append(float(cv2.matchTemplate(rp, cur, cv2.TM_CCOEFF_NORMED).max()))
+    return out
+
+
 def read_slots(frame, cfg):
     lab = cv2.cvtColor(cv2.GaussianBlur(frame, (5, 5), 0), cv2.COLOR_BGR2LAB)
     results = []
-    for (x, y) in cfg["slots"]:
+    for (x, y), es in zip(cfg["slots"], empty_scores(frame, cfg)):
+        if es is not None and es >= cfg.get("empty_match", 0.35):
+            results.append({"lab": None, "mask": None, "area": 0, "empty_score": es})
+            continue
         color, mask, area = splotch_color(lab, (int(x), int(y)), cfg["lid_radius"], cfg["min_blob_px"])
-        results.append({"lab": color, "mask": mask, "area": area})
+        results.append({"lab": color, "mask": mask, "area": area, "empty_score": es})
     return results
+
+
+def calibrate_empty(cfg):
+    """Tray must be EMPTY. Saves the reference photo the empty-slot check uses."""
+    frame = grab_one(cfg)
+    cv2.imwrite(EMPTY_REF_PATH, cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
+    print("saved", EMPTY_REF_PATH)
+    print("check (all should be high, ~1.0):", [None if s is None else round(s, 2) for s in empty_scores(frame, cfg)])
 
 
 def classify(results, cfg):
@@ -275,13 +326,14 @@ def run_once(cfg, debug):
     results = read_slots(frame, cfg)
     names = classify(results, cfg)
     for i, (n, d) in enumerate(names):
-        print("slot %d: %-12s %s" % (i + 1, n, "" if d is None else "dist %.1f" % d))
+        es = results[i].get("empty_score")
+        print("slot %d: %-12s %-10s grate-match %s" % (i + 1, n, "" if d is None else "dist %.1f" % d, "-" if es is None else "%.2f" % es))
     print(json.dumps(payload(names, cfg)))
     if debug:
         draw_debug(frame, cfg, results, names, os.path.join(HERE, "barrel_debug.jpg"))
 
 
-VERSION = "2.0.1"
+VERSION = "2.0.2"
 PULSE_S = 2.0          # same 2 s True/False pulse the RFID board sent
 HEARTBEAT_S = 15.0
 STATUS_REASSERT_S = 60.0
@@ -496,6 +548,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--calibrate", action="store_true")
     ap.add_argument("--once", action="store_true")
+    ap.add_argument("--calibrate-empty", action="store_true", help="tray EMPTY: save empty_tray_ref.png for the empty-slot check")
     ap.add_argument("--debug", action="store_true", help="save annotated barrel_debug.jpg")
     ap.add_argument("--interval", type=float, default=1.0)
     ap.add_argument("--test-root", help="publish under this root instead of MermaidsTale/MiniBarrels/ (bench test)")
@@ -503,7 +556,9 @@ def main():
     cfg = load_config()
     if a.test_root:
         cfg["_root"] = a.test_root.rstrip("/") + "/"
-    if a.calibrate:
+    if a.calibrate_empty:
+        calibrate_empty(cfg)
+    elif a.calibrate:
         calibrate(cfg, a.debug)
     elif a.once:
         run_once(cfg, a.debug)

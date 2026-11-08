@@ -281,7 +281,7 @@ def run_once(cfg, debug):
         draw_debug(frame, cfg, results, names, os.path.join(HERE, "barrel_debug.jpg"))
 
 
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 PULSE_S = 2.0          # same 2 s True/False pulse the RFID board sent
 HEARTBEAT_S = 15.0
 STATUS_REASSERT_S = 60.0
@@ -338,6 +338,10 @@ class BarrelBoard:
         if "_root" not in self.cfg:
             client.subscribe("MermaidsTale/BalancingScale/command")
         client.subscribe(self.root + "status")
+        # 2026-11-07: the AI stack's game-end sweeper wipes ALL retained
+        # MermaidsTale/#, incl. our vision/status ONLINE -> WatchTower read
+        # "never seen" for up to 60 s and flagged a running script.
+        client.subscribe(self.root + "vision/status")
         with self.lock:
             self.pending.append(("__connected__", ""))
 
@@ -377,6 +381,11 @@ class BarrelBoard:
                 # our status -> put the truth back
                 if self.last_status and payload != self.last_status:
                     self._publish_status()
+            elif topic == self.root + "vision/status":
+                # wiped by a retained sweep, or a stale OFFLINE (old instance's
+                # last-will) while we're alive -> put ONLINE back
+                if payload != "ONLINE":
+                    self.pub("vision/status", "ONLINE", retain=True)
             elif topic.endswith("BalancingScale/command"):
                 if up == "PUZZLE_RESET":
                     self.reset("scale PUZZLE_RESET")

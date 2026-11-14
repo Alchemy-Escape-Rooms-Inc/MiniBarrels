@@ -132,6 +132,9 @@ class FrameGrabber:
         return None
 
 
+COLORFUL_CHROMA = 30          # Lab chroma above this = a painted color, not wood/shadow/rim
+
+
 def splotch_color(lab, center, radius, min_px):
     """Find the splotch inside one lid; return (mean Lab, blob mask, pixel count)."""
     h, w = lab.shape[:2]
@@ -150,6 +153,22 @@ def splotch_color(lab, center, radius, min_px):
     glare = (labf[..., 0] > lid[0] + 8) & (chroma < 22)
     cand = ((diff > 28) & (inner > 0) & ~glare).astype(np.uint8) * 255
     cand = cv2.morphologyEx(cand, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+
+    # v2.0.3: COLORED splotch first. 11-13/11-14 the Red (Vanilla) lid reads almost
+    # white on camera, the red paint broke into small pieces around a blown-out
+    # middle, and the dark lid lip (a bigger, colorless blob) won -> "Black" or
+    # "unknown" for Red. Pool every clearly colored pixel; only if there are too
+    # few (the Black splotch is colorless) fall back to the biggest-blob rule.
+    colorful = ((cand > 0) & (chroma > COLORFUL_CHROMA)).astype(np.uint8) * 255
+    colorful = cv2.morphologyEx(colorful, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    colorful &= inner
+    if cv2.countNonZero(colorful) >= min_px:
+        mask = colorful > 0
+        px = labf[mask]
+        keep = px[px[:, 0] < 235]
+        if len(keep) >= min_px // 2:
+            px = keep
+        return np.median(px, axis=0), mask, int(mask.sum())
 
     n, labels, stats, cents = cv2.connectedComponentsWithStats(cand)
     if n <= 1:
@@ -333,7 +352,7 @@ def run_once(cfg, debug):
         draw_debug(frame, cfg, results, names, os.path.join(HERE, "barrel_debug.jpg"))
 
 
-VERSION = "2.0.2"
+VERSION = "2.0.3"
 PULSE_S = 2.0          # same 2 s True/False pulse the RFID board sent
 HEARTBEAT_S = 15.0
 STATUS_REASSERT_S = 60.0

@@ -132,6 +132,128 @@ class FrameGrabber:
         return None
 
 
+class StillGrabber:
+    """v2.1.0: asks the camera for STILL PHOTOS (its web interface) instead of
+    reading the live video. 11-27: the live video of this camera comes in smeared
+    for up to ~10 s after every connect and again now and then (broken-picture
+    errors from the decoder); a smeared tray read as "unknown"/"Black". A still
+    photo is always a whole, clean picture (about 0.4 s each)."""
+
+    def __init__(self, cfg, background=True):
+        import ssl
+        self.ip = cfg["camera_ip"]
+        self.user = cfg["camera_user"]
+        # the camera only speaks old-style https with its own certificate
+        self.ctx = ssl.create_default_context()
+        self.ctx.check_hostname = False
+        self.ctx.verify_mode = ssl.CERT_NONE
+        try:
+            self.ctx.set_ciphers("ALL:@SECLEVEL=0")
+        except Exception:
+            pass
+        self.base = None
+        self.token = None
+        self.token_until = 0.0
+        self.frame = None
+        self.stamp = 0.0
+        self.lock = threading.Lock()
+        self.running = True
+        self.min_gap = float(cfg.get("still_gap_s", 0.5))
+        if background:
+            threading.Thread(target=self._loop, daemon=True).start()
+
+    def _open(self, url, data=None, timeout=10):
+        import urllib.request
+        req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"} if data else {})
+        return urllib.request.urlopen(req, timeout=timeout, context=self.ctx).read()
+
+    def _login(self):
+        body = json.dumps([{"cmd": "Login", "param": {"User": {
+            "userName": self.user, "password": camera_password()}}}]).encode()
+        last = None
+        for scheme in ("https", "http"):
+            base = "%s://%s/cgi-bin/api.cgi" % (scheme, self.ip)
+            try:
+                r = json.loads(self._open(base + "?cmd=Login", body))
+                tok = r[0]["value"]["Token"]
+                self.base, self.token = base, tok["name"]
+                self.token_until = time.time() + max(60, int(tok.get("leaseTime", 3600)) - 120)
+                return
+            except Exception as e:
+                last = e
+        raise RuntimeError("camera login failed: %s" % type(last).__name__)
+
+    def logout(self):
+        if self.token and self.base:
+            try:
+                self._open(self.base + "?cmd=Logout&token=" + self.token,
+                           json.dumps([{"cmd": "Logout", "param": {}}]).encode(), timeout=5)
+            except Exception:
+                pass
+        self.token = None
+
+    def snap(self):
+        """One full-size picture, or None."""
+        if not self.token or time.time() > self.token_until:
+            self.logout()
+            self._login()
+        data = self._open("%s?cmd=Snap&channel=0&rs=barrelcam%d&token=%s" % (
+            self.base, int(time.time() * 1000), self.token), timeout=15)
+        img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+        if img is None:                 # the camera answered with an error text: token no longer good
+            self.token = None
+        return img
+
+    def _loop(self):
+        bad = 0
+        while self.running:
+            t0 = time.time()
+            try:
+                img = self.snap()
+            except Exception as e:
+                img = None
+                self.token = None
+                if bad == 0:
+                    print("[cam] no still photo from the camera (%s), retrying" % type(e).__name__, flush=True)
+            if img is None:
+                bad += 1
+                time.sleep(min(5.0, 0.5 * bad))
+                continue
+            if bad:
+                print("[cam] still photos are back", flush=True)
+            bad = 0
+            with self.lock:
+                self.frame, self.stamp = img, time.time()
+            time.sleep(max(0.0, self.min_gap - (time.time() - t0)))
+        self.logout()
+
+    def latest(self, max_age=5.0, timeout=15.0):
+        end = time.time() + timeout
+        while time.time() < end:
+            with self.lock:
+                if self.frame is not None and time.time() - self.stamp < max_age:
+                    return self.frame.copy()
+            time.sleep(0.05)
+        return None
+
+
+def make_grabber(cfg):
+    """Still photos when the camera gives them (clean), else the live video as before.
+    Returns (grabber, uses_video)."""
+    if cfg.get("use_stills", True):
+        try:
+            probe = StillGrabber(cfg, background=False)
+            img = probe.snap()
+            probe.logout()
+            if img is not None:
+                print("[cam] using still photos (%dx%d)" % (img.shape[1], img.shape[0]), flush=True)
+                return StillGrabber(cfg), False
+            print("[cam] the camera gave no still photo - using the live video", flush=True)
+        except Exception as e:
+            print("[cam] still photos not available (%s) - using the live video" % e, flush=True)
+    return FrameGrabber(rtsp_url(cfg)), True
+
+
 COLORFUL_CHROMA = 30          # Lab chroma above this = a painted color, not wood/shadow/rim
 
 
@@ -239,7 +361,9 @@ def read_slots(frame, cfg):
             results.append({"lab": None, "mask": None, "area": 0, "empty_score": es})
             continue
         color, mask, area = splotch_color(lab, (int(x), int(y)), cfg["lid_radius"], cfg["min_blob_px"])
-        results.append({"lab": color, "mask": mask, "area": area, "empty_score": es})
+        # occupied = the grate is hidden, so SOMETHING sits in the slot (needs the empty photo)
+        results.append({"lab": color, "mask": mask, "area": area, "empty_score": es,
+                        "occupied": es is not None})
     return results
 
 
@@ -256,7 +380,9 @@ def classify(results, cfg):
     refs = {k: np.array(v, np.float32) for k, v in cfg["colors"].items()}
     for r in results:
         if r["lab"] is None:
-            names.append(("empty", None))
+            # v2.1.0: a barrel whose splotch cannot be found (washed-out lid) is a
+            # barrel we cannot name, NOT an empty slot
+            names.append(("unknown", None) if r.get("occupied") else ("empty", None))
             continue
         if not refs:
             names.append(("uncalibrated", None))
@@ -280,6 +406,59 @@ def classify(results, cfg):
                 seen[n] = i
         else:
             seen[n] = i
+    return deduce(names, results, cfg)
+
+
+def deduce(names, results, cfg):
+    """v2.1.0 (11-26 game: all five slots held a barrel for 11 minutes, yet the
+    camera never named more than four at once - Red and Green read "unknown"
+    most of the time, so the puzzle could not solve and gave no feedback).
+
+    There are exactly five barrels. When EVERY slot holds a barrel and one or two
+    of them cannot be named by color alone, the unnamed ones can only be the
+    colors not seen anywhere else:
+      one unnamed  -> it is the one color left over
+      two unnamed  -> the two colors left over, given to the slots they look
+                      more like (only when that choice is clear)
+    Never used while any slot is empty, so it cannot invent a barrel."""
+    colors = list(cfg["colors"])
+    if len(colors) != len(names) or not colors:
+        return names
+    if any(n == "empty" for n, _ in names) or not all(r.get("occupied") for r in results):
+        return names
+    known = [n for n, _ in names if n in colors]
+    open_slots = [i for i, (n, _) in enumerate(names) if n not in colors]
+    left = [c for c in colors if c not in known]
+    if not open_slots or len(open_slots) != len(left) or len(open_slots) > 2:
+        return names
+    refs = {k: np.array(v, np.float32) for k, v in cfg["colors"].items()}
+
+    def dist(i, c):
+        lab = results[i]["lab"]
+        return None if lab is None else float(np.linalg.norm(lab - refs[c]))
+
+    names = list(names)
+    if len(open_slots) == 1:
+        i, c = open_slots[0], left[0]
+        names[i] = (c, dist(i, c))
+        results[i]["deduced"] = True
+        return names
+    i0, i1 = open_slots
+    c0, c1 = left
+    a = [dist(i0, c0), dist(i1, c1)]          # pairing A: i0=c0, i1=c1
+    b = [dist(i0, c1), dist(i1, c0)]          # pairing B: i0=c1, i1=c0
+    cost_a = cost_b = 0.0
+    used = 0
+    for da, db in zip(a, b):
+        if da is None or db is None:
+            continue
+        cost_a += da; cost_b += db; used += 1
+    if used == 0 or abs(cost_a - cost_b) < cfg.get("deduce_margin", 20.0) * used:
+        return names                           # no clear choice -> stay unknown
+    pick = [(i0, c0), (i1, c1)] if cost_a < cost_b else [(i0, c1), (i1, c0)]
+    for i, c in pick:
+        names[i] = (c, dist(i, c))
+        results[i]["deduced"] = True
     return names
 
 
@@ -299,8 +478,24 @@ def draw_debug(frame, cfg, results, names, path):
 
 
 def grab_one(cfg):
+    if cfg.get("use_stills", True):
+        try:
+            sg = StillGrabber(cfg, background=False)
+            frame = sg.snap()
+            sg.logout()
+            if frame is not None:
+                return frame
+        except Exception as e:
+            print("[cam] still photo failed (%s) - trying the live video" % e, flush=True)
     g = FrameGrabber(rtsp_url(cfg))
     frame = g.latest()
+    if frame is not None:
+        # 11-27: the first ~7 s after connecting are smeared (broken video until the
+        # camera sends a full picture) - a smeared slot 5 read "Black" on an empty tray
+        time.sleep(STREAM_WARMUP_S)
+        newer = g.latest()
+        if newer is not None:
+            frame = newer
     g.running = False
     if frame is None:
         sys.exit("Could not get a frame from the camera")
@@ -346,13 +541,21 @@ def run_once(cfg, debug):
     names = classify(results, cfg)
     for i, (n, d) in enumerate(names):
         es = results[i].get("empty_score")
-        print("slot %d: %-12s %-10s grate-match %s" % (i + 1, n, "" if d is None else "dist %.1f" % d, "-" if es is None else "%.2f" % es))
+        print("slot %d: %-12s %-10s grate-match %s%s" % (i + 1, n, "" if d is None else "dist %.1f" % d, "-" if es is None else "%.2f" % es,
+                                                       "  (deduced: the only color left)" if results[i].get("deduced") else ""))
     print(json.dumps(payload(names, cfg)))
     if debug:
         draw_debug(frame, cfg, results, names, os.path.join(HERE, "barrel_debug.jpg"))
 
 
-VERSION = "2.0.3"
+VERSION = "2.1.0"
+STREAM_WARMUP_S = 8.0  # first seconds of the video stream are smeared - never judged
+UNKNOWN_PATIENCE = 8   # a NAMED barrel must read "unknown" this many reads in a row before
+                       # it is dropped (glare / a hand flickered named->unknown->named and
+                       # every re-naming was a fresh "wrong barrel" for RedBeard, 13x on 11-26)
+EVIDENCE_EVERY_S = 5.0     # while barrels are on the tray: save a small photo this often
+EVIDENCE_KEEP_DAYS = 4
+EVIDENCE_DIR = os.path.join(HERE, "frames")
 PULSE_S = 2.0          # same 2 s True/False pulse the RFID board sent
 HEARTBEAT_S = 15.0
 STATUS_REASSERT_S = 60.0
@@ -522,7 +725,8 @@ class BarrelBoard:
                 "camera": "ok" if cam_ok else "no_frame",
                 "order": list(self.order or ()),
                 "barrels": [self.color_to_spice.get(c, c) for c in (self.order or ())],
-                "solved": self.solved, "armed": self.armed, "v": VERSION}))
+                "solved": self.solved, "armed": self.armed, "v": VERSION,
+                "raw": getattr(self, "raw", None)}))
         if now - self._sa >= STATUS_REASSERT_S:
             self._sa = now
             self.pub("vision/status", "ONLINE", retain=True)
@@ -532,7 +736,7 @@ def run_forever(cfg, interval):
     if not cfg["solution"] or not cfg["barrel_names"]:
         sys.exit("config needs 'solution' and 'barrel_names' to run as the puzzle")
     board = BarrelBoard(cfg)
-    g = FrameGrabber(rtsp_url(cfg))
+    g, uses_video = make_grabber(cfg)
     from collections import Counter, deque
     nslots = len(cfg["slots"])
     history = [deque(maxlen=5) for _ in range(nslots)]
@@ -541,26 +745,120 @@ def run_forever(cfg, interval):
     # a half-settled first read looked like "order broken" -> armed -> the next
     # read "solved" it and M3 fired the barrel finale at startup).
     stable = [None] * nslots
+    unknown_run = [0] * nslots
+    colors = set(cfg["colors"])
     print("BarrelCam v%s watching barrels (solution %s)" % (VERSION, ",".join(cfg["solution"])), flush=True)
+    warm_until = None
+    last_evidence = 0.0
     while True:
         board.handle_commands()
         frame = g.latest(timeout=interval)
         cam_ok = frame is not None
+        if cam_ok and warm_until is None:
+            warm_until = time.time() + (STREAM_WARMUP_S if uses_video else 0.0)
+        if cam_ok and time.time() < warm_until:
+            board.service(cam_ok)
+            time.sleep(interval)
+            continue
         if cam_ok:
-            reads = [n for n, _ in classify(read_slots(frame, cfg), cfg)]
+            results = read_slots(frame, cfg)
+            named = classify(results, cfg)
+            reads = [n for n, _ in named]
+            board.raw = [[n, None if d is None else round(d), None if r["empty_score"] is None else round(r["empty_score"], 2),
+                          1 if r.get("deduced") else 0] for (n, d), r in zip(named, results)]
             # per-slot majority vote over the last 5 reads (~5 s): a hand
             # passing over, or a glare flicker, never changes a slot
             for i, r in enumerate(reads):
                 history[i].append(r)
+                unknown_run[i] = unknown_run[i] + 1 if r == "unknown" else 0
                 top, cnt = Counter(history[i]).most_common(1)[0]
                 if cnt >= 3:
+                    if top == "unknown" and stable[i] in colors and unknown_run[i] < UNKNOWN_PATIENCE:
+                        continue            # keep the name a little longer (see UNKNOWN_PATIENCE)
                     stable[i] = top
+            if time.time() - last_evidence >= EVIDENCE_EVERY_S and any(r != "empty" for r in reads):
+                last_evidence = time.time()
+                save_evidence(frame, cfg, reads)
             order = tuple(stable)
             if None not in order and order != board.order:
                 board.update(order)
                 board.pub("order", json.dumps(payload([(n, None) for n in order], cfg)))
         board.service(cam_ok)
         time.sleep(interval)
+
+
+def save_evidence(frame, cfg, reads):
+    """11-26: nothing was kept from the failed game, so nobody could see WHY Red and
+    Green read "unknown". Keep a small photo of the tray every few seconds while
+    barrels are on it (frames/, a few days, never in git)."""
+    try:
+        os.makedirs(EVIDENCE_DIR, exist_ok=True)
+        xs = [int(x) for x, _ in cfg["slots"]]; ys = [int(y) for _, y in cfg["slots"]]
+        pad = int(cfg["lid_radius"] * 2)
+        h, w = frame.shape[:2]
+        crop = frame[max(0, min(ys) - pad):min(h, max(ys) + pad), max(0, min(xs) - pad):min(w, max(xs) + pad)]
+        name = time.strftime("%Y%m%d_%H%M%S") + "_" + "-".join(r[:3] for r in reads) + ".jpg"
+        cv2.imwrite(os.path.join(EVIDENCE_DIR, name), crop, [cv2.IMWRITE_JPEG_QUALITY, 85])
+        if int(time.time()) % 600 < EVIDENCE_EVERY_S + 1:            # tidy up now and then
+            cutoff = time.time() - EVIDENCE_KEEP_DAYS * 86400
+            for f in os.listdir(EVIDENCE_DIR):
+                p = os.path.join(EVIDENCE_DIR, f)
+                if f.endswith(".jpg") and os.path.getmtime(p) < cutoff:
+                    os.remove(p)
+    except Exception as e:                       # evidence must never stop the puzzle
+        print("[evidence] %s" % e, flush=True)
+
+
+def selftest():
+    """Checks the naming rules without a camera:  python barrel_order.py --selftest"""
+    cfg = dict(DEFAULT_CONFIG)
+    cfg["colors"] = {"Red": [157, 165, 111], "Yellow": [209, 126, 167], "Green": [205, 92, 154],
+                     "Blue": [113, 155, 66], "Black": [11, 130, 130]}
+    C = {k: np.array(v, np.float32) for k, v in cfg["colors"].items()}
+    off = np.array([40, 45, 40], np.float32)       # a color pushed 72 away = "unknown" on its own
+
+    def slot(lab=None, occupied=True):
+        return {"lab": None if lab is None else np.array(lab, np.float32), "mask": None, "area": 0,
+                "empty_score": 0.1 if occupied else 0.8, "occupied": occupied}
+
+    def run(slots):
+        return [n for n, _ in classify(slots, cfg)]
+
+    fails = []
+
+    def check(what, got, want):
+        ok = got == want
+        print("  %-74s %s" % (what, "ok" if ok else "FAIL got %s" % got))
+        if not ok:
+            fails.append(what)
+
+    win = ["Red", "Yellow", "Green", "Blue", "Black"]
+    E = lambda: slot(occupied=False)
+    check("five clear barrels", run([slot(C[c]) for c in win]), win)
+    check("empty tray", run([E(), E(), E(), E(), E()]), ["empty"] * 5)
+    check("Green washed out (no splotch), four clear -> Green by elimination",
+          run([slot(C["Red"]), slot(C["Yellow"]), slot(None), slot(C["Blue"]), slot(C["Black"])]), win)
+    check("Green off-color, four clear -> Green by elimination",
+          run([slot(C["Red"]), slot(C["Yellow"]), slot(C["Green"] + off), slot(C["Blue"]), slot(C["Black"])]), win)
+    check("11-26 picture: Black,Yellow,?,?,Blue with Red+Green off-color -> both named",
+          run([slot(C["Black"]), slot(C["Yellow"]), slot(C["Red"] + off), slot(C["Green"] + off), slot(C["Blue"])]),
+          ["Black", "Yellow", "Red", "Green", "Blue"])
+    check("same, Red and Green the other way round",
+          run([slot(C["Black"]), slot(C["Yellow"]), slot(C["Green"] + off), slot(C["Red"] + off), slot(C["Blue"])]),
+          ["Black", "Yellow", "Green", "Red", "Blue"])
+    check("two unreadable barrels with no splotch at all -> stay unknown (no guess)",
+          run([slot(C["Black"]), slot(C["Yellow"]), slot(None), slot(None), slot(C["Blue"])]),
+          ["Black", "Yellow", "unknown", "unknown", "Blue"])
+    check("one slot EMPTY -> nothing is deduced",
+          run([slot(C["Red"]), slot(C["Yellow"]), slot(C["Green"] + off), slot(C["Blue"]), E()]),
+          ["Red", "Yellow", "unknown", "Blue", "empty"])
+    check("three unreadable -> stay unknown",
+          run([slot(None), slot(C["Yellow"]), slot(None), slot(None), slot(C["Blue"])]),
+          ["unknown", "Yellow", "unknown", "unknown", "Blue"])
+    check("unreadable barrel in a slot is 'unknown', not 'empty'",
+          run([slot(None), E(), E(), E(), E()]), ["unknown", "empty", "empty", "empty", "empty"])
+    print("SELFTEST", "FAILED: %d" % len(fails) if fails else "PASSED")
+    return 1 if fails else 0
 
 
 def main():
@@ -570,8 +868,11 @@ def main():
     ap.add_argument("--calibrate-empty", action="store_true", help="tray EMPTY: save empty_tray_ref.png for the empty-slot check")
     ap.add_argument("--debug", action="store_true", help="save annotated barrel_debug.jpg")
     ap.add_argument("--interval", type=float, default=1.0)
+    ap.add_argument("--selftest", action="store_true", help="check the naming rules (no camera needed)")
     ap.add_argument("--test-root", help="publish under this root instead of MermaidsTale/MiniBarrels/ (bench test)")
     a = ap.parse_args()
+    if a.selftest:
+        sys.exit(selftest())
     cfg = load_config()
     if a.test_root:
         cfg["_root"] = a.test_root.rstrip("/") + "/"

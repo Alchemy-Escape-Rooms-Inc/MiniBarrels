@@ -548,11 +548,14 @@ def run_once(cfg, debug):
         draw_debug(frame, cfg, results, names, os.path.join(HERE, "barrel_debug.jpg"))
 
 
-VERSION = "2.1.0"
+VERSION = "2.1.1"
 STREAM_WARMUP_S = 8.0  # first seconds of the video stream are smeared - never judged
-UNKNOWN_PATIENCE = 8   # a NAMED barrel must read "unknown" this many reads in a row before
-                       # it is dropped (glare / a hand flickered named->unknown->named and
-                       # every re-naming was a fresh "wrong barrel" for RedBeard, 13x on 11-26)
+UNKNOWN_PATIENCE = 8   # a NAMED barrel must read something else (unknown OR empty) this many
+                       # reads in a row before it is dropped. 11-26: glare / a hand flickered
+                       # named->unknown->named; every flicker sent Clear then True/False again,
+                       # so the story replayed the barrel sound 14x and RedBeard said "wrong
+                       # barrel" 13x. A barrel that shows up NAMED in another slot is released
+                       # at once, so moving a barrel is still followed promptly.
 EVIDENCE_EVERY_S = 5.0     # while barrels are on the tray: save a small photo this often
 EVIDENCE_KEEP_DAYS = 4
 EVIDENCE_DIR = os.path.join(HERE, "frames")
@@ -745,7 +748,7 @@ def run_forever(cfg, interval):
     # a half-settled first read looked like "order broken" -> armed -> the next
     # read "solved" it and M3 fired the barrel finale at startup).
     stable = [None] * nslots
-    unknown_run = [0] * nslots
+    gone_run = [0] * nslots
     colors = set(cfg["colors"])
     print("BarrelCam v%s watching barrels (solution %s)" % (VERSION, ",".join(cfg["solution"])), flush=True)
     warm_until = None
@@ -768,14 +771,14 @@ def run_forever(cfg, interval):
                           1 if r.get("deduced") else 0] for (n, d), r in zip(named, results)]
             # per-slot majority vote over the last 5 reads (~5 s): a hand
             # passing over, or a glare flicker, never changes a slot
+            tops = [None] * nslots
             for i, r in enumerate(reads):
                 history[i].append(r)
-                unknown_run[i] = unknown_run[i] + 1 if r == "unknown" else 0
+                gone_run[i] = 0 if r == stable[i] else gone_run[i] + 1
                 top, cnt = Counter(history[i]).most_common(1)[0]
                 if cnt >= 3:
-                    if top == "unknown" and stable[i] in colors and unknown_run[i] < UNKNOWN_PATIENCE:
-                        continue            # keep the name a little longer (see UNKNOWN_PATIENCE)
-                    stable[i] = top
+                    tops[i] = top
+            stable = settle(stable, tops, gone_run, colors)
             if time.time() - last_evidence >= EVIDENCE_EVERY_S and any(r != "empty" for r in reads):
                 last_evidence = time.time()
                 save_evidence(frame, cfg, reads)
@@ -785,6 +788,21 @@ def run_forever(cfg, interval):
                 board.pub("order", json.dumps(payload([(n, None) for n in order], cfg)))
         board.service(cam_ok)
         time.sleep(interval)
+
+
+def settle(stable, tops, gone_run, colors):
+    """What each slot is reported as, given what it was (stable), what the last
+    reads agree on (tops, None = no agreement) and for how many reads in a row
+    it has not looked like its reported self (gone_run). See UNKNOWN_PATIENCE."""
+    out = list(stable)
+    for i, top in enumerate(tops):
+        if top is None or top == stable[i]:
+            continue
+        held = stable[i] in colors and top not in colors and gone_run[i] < UNKNOWN_PATIENCE
+        if held and not any(tops[j] == stable[i] for j in range(len(tops)) if j != i):
+            continue                 # keep the name a little longer
+        out[i] = top
+    return out
 
 
 def save_evidence(frame, cfg, reads):
@@ -857,6 +875,19 @@ def selftest():
           ["unknown", "Yellow", "unknown", "unknown", "Blue"])
     check("unreadable barrel in a slot is 'unknown', not 'empty'",
           run([slot(None), E(), E(), E(), E()]), ["unknown", "empty", "empty", "empty", "empty"])
+    col = set(cfg["colors"])
+    check("flicker: a named barrel reading unknown for 5 reads keeps its name",
+          settle(["Red", "empty"], ["unknown", "empty"], [5, 0], col), ["Red", "empty"])
+    check("flicker: a named barrel reading empty for 5 reads keeps its name (no Clear yet)",
+          settle(["Red", "empty"], ["empty", "empty"], [5, 0], col), ["Red", "empty"])
+    check("really gone: 8 reads in a row -> dropped",
+          settle(["Red", "empty"], ["empty", "empty"], [8, 0], col), ["empty", "empty"])
+    check("moved: the barrel shows up named in another slot -> old slot released at once",
+          settle(["Red", "empty"], ["empty", "Red"], [3, 3], col), ["empty", "Red"])
+    check("swapped for another NAMED barrel -> followed at once",
+          settle(["Red", "empty"], ["Blue", "empty"], [3, 0], col), ["Blue", "empty"])
+    check("no agreement between reads -> nothing changes",
+          settle(["Red", "empty"], [None, None], [2, 2], col), ["Red", "empty"])
     print("SELFTEST", "FAILED: %d" % len(fails) if fails else "PASSED")
     return 1 if fails else 0
 
